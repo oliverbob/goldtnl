@@ -506,6 +506,21 @@ async fn pump_response(
         }
     }
 
+    // WebSocket upgrade: hand the connection over raw in both directions.
+    if is_101 {
+        sock.write_all(&pending[..head_end]).await?;
+        let (mut sr, mut sw) = tokio::io::split(stream);
+        let (mut cr, mut cw) = tokio::io::split(sock);
+        let a = tokio::io::copy(&mut sr, &mut cw);
+        let b = tokio::io::copy(&mut cr, &mut sw);
+        tokio::pin!(a, b);
+        tokio::select! {
+            _ = a => {}
+            _ = b => {}
+        }
+        return Ok(false);
+    }
+
     // Collect the body (framed), capped; big bodies skip compression.
     const CAP: usize = 16 * 1024 * 1024;
     let mut body: Vec<u8> = Vec::with_capacity(pending_clen.unwrap_or(4096).min(CAP));
@@ -615,7 +630,28 @@ async fn pump_response(
         return Ok(http11 && !conn_close);
     }
 
-    sock.write_all(&pending[..head_end]).await?;
+    // Upstream may have been chunked; we hold the whole body, so reframe
+    // with an explicit content-length instead of forwarding the raw
+    // transfer-encoding header.
+    let mut out_head = Vec::with_capacity(head_end + 32);
+    let mut first = true;
+    for line in head.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if first {
+            first = false;
+        } else {
+            let ll = line.to_ascii_lowercase();
+            if ll.starts_with("transfer-encoding:") {
+                continue;
+            }
+        }
+        out_head.extend_from_slice(line.as_bytes());
+        out_head.extend_from_slice(b"\r\n");
+    }
+    out_head.extend_from_slice(format!("content-length: {}\r\n\r\n", body.len()).as_bytes());
+    sock.write_all(&out_head).await?;
     sock.write_all(&body).await?;
     Ok(http11 && !conn_close)
 }
