@@ -127,9 +127,9 @@ work-connection handshake per asset.
 
 ## Auto-compression
 
-The vhost compresses every response that can be compressed: if the upstream
-didn't already encode the body and the client sent `Accept-Encoding: gzip`,
-the server gzips text-ish bodies (skips images/fonts/video/audio and
-already-encoded streams) and rewrites the headers. Upstream brotli (the
-harness compresses with br) passes through untouched. Large bodies >16 MiB
-pass through uncompressed to bound memory.
+Every HTTP service behind the tunnel is compressed at the vhost, negotiated
+from the client's `Accept-Encoding`: brotli (`br`) preferred, then `gzip`,
+then `deflate` (covers old iOS/macOS Safari). Bodies the upstream already
+encoded (e.g. the harness's brotli) pass through untouched; images/fonts/
+video/audio and already-compressed types are skipped; >16 MiB passes through
+uncompressed. TCP-mode ports are raw byte pipes and are never compressed.

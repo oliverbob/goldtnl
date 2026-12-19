@@ -367,6 +367,10 @@ struct ParsedReq {
     keep_alive: bool,
     /// Client accepts gzip responses.
     accept_gzip: bool,
+    /// Client accepts brotli responses.
+    accept_br: bool,
+    /// Client accepts deflate responses (older Safari/iOS).
+    accept_deflate: bool,
 }
 
 /// Read one request head. Ok(None) on clean EOF / oversize garbage.
@@ -392,6 +396,8 @@ async fn read_request_head(sock: &mut TcpStream) -> Result<Option<ParsedReq>> {
     let mut body_left = 0usize;
     let mut keep_alive = true;
     let mut accept_gzip = false;
+    let mut accept_br = false;
+    let mut accept_deflate = false;
     let mut sub = String::new();
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
     for (i, line) in head.lines().enumerate() {
@@ -416,7 +422,19 @@ async fn read_request_head(sock: &mut TcpStream) -> Result<Option<ParsedReq>> {
             }
             "content-length" => body_left = value.trim().parse().unwrap_or(0),
             "accept-encoding" => {
-                accept_gzip = value.to_ascii_lowercase().contains("gzip");
+                let ae = value.to_ascii_lowercase();
+                let q0 = |name: &str| {
+                    for part in ae.split(',') {
+                        let (n, params) = part.split_once(';').unwrap_or((part, ""));
+                        if n.trim() == name && !params.contains("q=0") {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                accept_gzip = q0("gzip");
+                accept_br = q0("br");
+                accept_deflate = q0("deflate");
             }
             "connection" => {
                 if value.trim().eq_ignore_ascii_case("close") {
@@ -434,6 +452,8 @@ async fn read_request_head(sock: &mut TcpStream) -> Result<Option<ParsedReq>> {
         subdomain: sub,
         keep_alive,
         accept_gzip,
+        accept_br,
+        accept_deflate,
     }))
 }
 
@@ -454,6 +474,8 @@ async fn pump_response(
     stream: &mut Stream,
     sock: &mut TcpStream,
     accept_gzip: bool,
+    accept_br: bool,
+    accept_deflate: bool,
 ) -> Result<bool> {
     let mut pending: Vec<u8> = Vec::with_capacity(8 * 1024);
     let mut chunk = [0u8; 32 * 1024];
@@ -596,19 +618,38 @@ async fn pump_response(
         }
     }
 
-    // Decide compression.
-    let want_gz = accept_gzip
-        && !is_101
+    // Decide compression: brotli preferred, gzip fallback, only when the
+    // client accepts it and the body is compressible.
+    let compressible_body = !is_101
         && !already_encoded
         && !too_big
         && body.len() >= 512
         && compressible(&ctype);
-    if want_gz {
-        let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 4), flate2::Compression::default());
-        use std::io::Write;
-        gz.write_all(&body)?;
-        let gz = gz.finish()?;
-        // Rewrite head: drop content-length, add encoding + new length.
+    let want_br = compressible_body && accept_br;
+    let want_gz = compressible_body && !want_br && accept_gzip;
+    let want_def = compressible_body && !want_br && !want_gz && accept_deflate;
+    if want_br || want_gz || want_def {
+        use std::io::Write as _;
+        let (encoding, compressed): (&str, Vec<u8>) = if want_br {
+            let mut w =
+                brotli::CompressorWriter::new(Vec::with_capacity(body.len() / 3), 4096, 5, 22);
+            w.write_all(&body)?;
+            ("br", w.into_inner())
+        } else if want_gz {
+            let mut gz = flate2::write::GzEncoder::new(
+                Vec::with_capacity(body.len() / 4),
+                flate2::Compression::default(),
+            );
+            gz.write_all(&body)?;
+            ("gzip", gz.finish()?)
+        } else {
+            let mut df = flate2::write::DeflateEncoder::new(
+                Vec::with_capacity(body.len() / 3),
+                flate2::Compression::default(),
+            );
+            df.write_all(&body)?;
+            ("deflate", df.finish()?)
+        };
         let mut new_head = Vec::with_capacity(head_end + 64);
         for line in head.lines() {
             if line.is_empty() {
@@ -621,12 +662,10 @@ async fn pump_response(
             new_head.extend_from_slice(line.as_bytes());
             new_head.extend_from_slice(b"\r\n");
         }
-        new_head.extend_from_slice(b"content-encoding: gzip\r\n");
-        new_head.extend_from_slice(
-            format!("content-length: {}\r\n\r\n", gz.len()).as_bytes(),
-        );
+        new_head.extend_from_slice(format!("content-encoding: {encoding}\r\n").as_bytes());
+        new_head.extend_from_slice(format!("content-length: {}\r\n\r\n", compressed.len()).as_bytes());
         sock.write_all(&new_head).await?;
-        sock.write_all(&gz).await?;
+        sock.write_all(&compressed).await?;
         return Ok(http11 && !conn_close);
     }
 
@@ -709,7 +748,7 @@ async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Regist
             stream.write_all(&buf[..take]).await?;
             left -= take;
         }
-        let keep = match tokio::time::timeout(Duration::from_secs(120), pump_response(stream, &mut sock, head.accept_gzip)).await {
+        let keep = match tokio::time::timeout(Duration::from_secs(120), pump_response(stream, &mut sock, head.accept_gzip, head.accept_br, head.accept_deflate)).await {
             Ok(Ok(k)) => k,
             _ => false,
         };
