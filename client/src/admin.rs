@@ -427,6 +427,9 @@ async fn handle(
             if mode != "safe" && mode != "power" {
                 return respond_json(StatusCode::BAD_REQUEST, br#"{"ok":false}"#);
             }
+            if let Some(parent) = mode_file().parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let _ = std::fs::write(mode_file(), mode);
             state.log("info", &format!("dashboard mode set to {mode}"));
             respond_json(StatusCode::OK, br#"{"ok":true}"#)
@@ -449,6 +452,17 @@ async fn handle(
             }
             let body = read_body(req).await;
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            // Step-up: with 2FA enabled, exposing requires a fresh code.
+            if ctx.twofa_on() {
+                let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
+                let secret = ctx.effective().totp_secret;
+                if code.is_empty() || !crate::totp::verify(&secret, code) {
+                    return respond_json(
+                        StatusCode::FORBIDDEN,
+                        br#"{"ok":false,"error":"current 2FA code required"}"#,
+                    );
+                }
+            }
             let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
             if port == 0 || port > 65535 {
                 return respond_json(StatusCode::BAD_REQUEST, br#"{"ok":false,"error":"bad port"}"#);

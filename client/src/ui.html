@@ -147,7 +147,8 @@
 <!-- 2FA enrollment (required before self-expose) -->
 <div class="overlay" id="twofaModal"><div class="panel">
   <h3>Setup 2FA</h3>
-  <p class="warn">Self-expose requires 2FA. Add this secret to your authenticator, then confirm with a code.</p>
+  <p class="warn">Scan with your authenticator, or enter the secret manually.</p>
+  <div id="twofaQr" style="background:#fff;padding:8px;border-radius:6px;width:fit-content;margin:0 auto 10px;"></div>
   <input id="twofaUri" readonly>
   <input id="twofaCode" inputmode="numeric" maxlength="6" placeholder="6-digit code">
   <div class="row">
@@ -164,6 +165,7 @@
      Anyone who learns the URL can reach that service. Only expose what you
      intend to be public.</p>
   <input id="exposePort" inputmode="numeric" placeholder="local port, e.g. 2020">
+  <input id="exposeCode" inputmode="numeric" maxlength="6" placeholder="current 2FA code" style="display:none">
   <div class="row">
     <button id="exposeCancel">Cancel</button>
     <button id="exposeGo" class="danger">Expose anyway</button>
@@ -237,16 +239,36 @@ $("opensophia").onclick = () => { window.open("http://127.0.0.1:2020", "_blank")
 /* ---------- self expose (2FA first) ---------- */
 let twofaOn = false;
 $("selfexpose").onclick = async () => {
+  $("exposeCode").style.display = twofaOn ? "" : "none";
   if (!twofaOn) {
     const r = await fetch("/api/2fa/enroll", { method: "POST" });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { alert(j.error || "enroll failed"); return; }
     $("twofaUri").value = j.uri;
+    showTwofaQr(j.uri);
     $("twofaModal").classList.add("show");
     return;
   }
   $("exposeOverlay").classList.add("show");
 };
+function showTwofaQr(uri) {
+  const box = $("twofaQr");
+  box.innerHTML = "";
+  const done = () => {
+    try {
+      new window.QRCode(box, { text: uri, width: 176, height: 176, correctLevel: window.QRCode.CorrectLevel.M });
+    } catch (e) { qrManual(); }
+  };
+  const qrManual = () => {
+    box.innerHTML = '<span style="color:var(--muted);font-size:12px">QR unavailable offline — use the secret below.</span>';
+  };
+  if (window.QRCode) { done(); return; }
+  const s = document.createElement("script");
+  s.src = "https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js";
+  s.onload = done;
+  s.onerror = qrManual;
+  document.head.appendChild(s);
+}
 $("twofaCancel").onclick = () => $("twofaModal").classList.remove("show");
 $("twofaGo").onclick = async () => {
   const r = await fetch("/api/2fa/enroll_confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("twofaCode").value }) });
@@ -260,7 +282,9 @@ $("twofaGo").onclick = async () => {
 $("exposeCancel").onclick = () => $("exposeOverlay").classList.remove("show");
 $("exposeGo").onclick = async () => {
   const port = parseInt($("exposePort").value, 10);
-  const r = await fetch("/api/self_expose", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ port }) });
+  const body = { port };
+  if (twofaOn) body.code = $("exposeCode").value;
+  const r = await fetch("/api/self_expose", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   $("exposeOverlay").classList.remove("show");
   if (r.ok) { poll(); } else { alert(j.error || "self-expose refused"); }
