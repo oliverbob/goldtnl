@@ -12,9 +12,11 @@ pub const MAX_EVENTS: usize = 300;
 pub const MAX_REQUESTS: usize = 500;
 
 /// Commands the dashboard can send to the engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ControlCommand {
     Reconnect,
+    /// Live-add a tunnel (Self-expose): register `subdomain` -> `local`.
+    AddTunnel { subdomain: String, local: String },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

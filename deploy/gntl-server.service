@@ -1,0 +1,16 @@
+[Unit]
+Description=goldtnl tunnel server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/gntl-server --config /etc/gntl/frps.toml
+Restart=always
+RestartSec=3
+# hardening
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

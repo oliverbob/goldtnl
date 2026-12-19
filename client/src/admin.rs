@@ -1,38 +1,166 @@
 //! Built-in dashboard server (ngrok-style, loopback by default).
 //!
 //!   GET  /              dashboard UI (embedded, no external assets)
+//!   GET  /api/flow      login flow: "totp" or "password+totp"
+//!   POST /api/login     stage 1: username+password (password+totp flow)
+//!   POST /api/2fa       stage 2: TOTP code -> session cookie
 //!   GET  /api/state     JSON snapshot: tunnels, requests, events, status
 //!   POST /api/reconnect ask the engine to drop and re-establish the session
+//!   GET  /api/profile   {user, mode, twofa, flow}
+//!   POST /api/mode      {mode: "safe"|"power"} persisted locally
+//!   POST /api/self_expose {port} live-add a public tunnel (power mode only)
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{header, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+use crate::config::SecurityConfig;
 use crate::state::{ControlCommand, SharedState};
 
 const UI_HTML: &str = include_str!("ui.html");
+const FAVICON: &[u8] = include_bytes!("favicon.png");
 
-pub async fn serve(listen: SocketAddr, state: Arc<SharedState>) -> anyhow::Result<()> {
+/// Auth state shared by the dashboard server.
+pub struct AuthCtx {
+    pub cfg: crate::config::SecurityConfig,
+    /// pre-auth tokens (password stage passed, awaiting TOTP) -> expiry ts
+    pending: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+impl AuthCtx {
+    pub fn new(cfg: crate::config::SecurityConfig) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    pub fn twofa_on(&self) -> bool {
+        !self.cfg.totp_secret.is_empty()
+    }
+
+    fn password_ok(&self, user: &str, pass: &str) -> bool {
+        if self.cfg.username.is_empty() || user != self.cfg.username {
+            return false;
+        }
+        if !self.cfg.password_sha256.is_empty() {
+            let mut h = Sha256::new();
+            h.update(pass.as_bytes());
+            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            return hex_eq(&hex, &self.cfg.password_sha256);
+        }
+        !self.cfg.password.is_empty() && pass == self.cfg.password
+    }
+
+    fn issue_pre(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(format!(
+            "{}-{}-{}",
+            std::process::id(),
+            now_nanos(),
+            (std::process::id() as u128) ^ now_nanos()
+        ));
+        let token: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), now_secs() + 120);
+        token
+    }
+
+    fn take_pre(&self, token: &str) -> bool {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        p.retain(|_, e| *e >= now_secs());
+        p.contains_key(token)
+    }
+}
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn hex_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+pub fn whoami() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".into())
+}
+
+pub fn session_token_pub() -> String {
+    session_token()
+}
+
+fn session_token() -> String {
+    let mut h = Sha256::new();
+    h.update(format!("{}-{}-{}", std::process::id(), now_nanos(), whoami()));
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mode_file() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    std::path::Path::new(&home).join(".config/gntl-tunnel.mode")
+}
+
+fn current_mode() -> String {
+    std::fs::read_to_string(mode_file())
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|m| m == "safe" || m == "power")
+        .unwrap_or_else(|| "safe".into())
+}
+
+/// Dashboard server: loopback HTTP API + embedded UI.
+pub async fn serve(
+    listen: SocketAddr,
+    state: Arc<SharedState>,
+    ctx: Arc<AuthCtx>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("binding dashboard on {listen}"))?;
-    state.log("info", &format!("dashboard: http://{listen}"));
+    let session_token = session_token();
+    state.log(
+        "info",
+        &format!(
+            "dashboard: http://{listen}{}",
+            if ctx.twofa_on() { " (2FA on)" } else { "" }
+        ),
+    );
     loop {
         let (stream, _) = listener.accept().await?;
         let state = state.clone();
+        let ctx = ctx.clone();
+        let token = session_token.clone();
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
             let svc = service_fn(move |req: Request<Incoming>| {
                 let state = state.clone();
-                async move { Ok::<_, hyper::Error>(handle(req, state).await) }
+                let ctx = ctx.clone();
+                let token = token.clone();
+                async move { Ok::<_, hyper::Error>(handle(req, state, ctx, token).await) }
             });
             if let Err(e) = http1::Builder::new().serve_connection(io, svc).await {
                 // Client hangups are normal; anything else is worth a log line.
@@ -44,23 +172,174 @@ pub async fn serve(listen: SocketAddr, state: Arc<SharedState>) -> anyhow::Resul
     }
 }
 
-async fn handle(req: Request<Incoming>, state: Arc<SharedState>) -> Response<Full<Bytes>> {
-    match (req.method(), req.uri().path()) {
-        (&Method::GET, "/") => respond(
+#[allow(clippy::too_many_arguments)]
+async fn handle(
+    req: Request<Incoming>,
+    state: Arc<SharedState>,
+    ctx: Arc<AuthCtx>,
+    token: String,
+) -> Response<Full<Bytes>> {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+
+    let ungated = matches!(
+        (method.clone(), path.as_str()),
+        (Method::GET, "/")
+            | (Method::GET, "/favicon.ico")
+            | (Method::GET, "/api/flow")
+            | (Method::POST, "/api/login")
+            | (Method::POST, "/api/2fa")
+    );
+
+    if !ungated && ctx.twofa_on() {
+        let ok = req
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .map(|c| c.split(';').any(|p| p.trim() == format!("gbl_auth={token}")))
+            .unwrap_or(false);
+        if !ok {
+            return respond_json(StatusCode::UNAUTHORIZED, br#"{"auth_required":true}"#);
+        }
+    }
+
+    match (method, path.as_str()) {
+        (Method::GET, "/") => respond(
             StatusCode::OK,
             "text/html; charset=utf-8",
             UI_HTML.as_bytes().to_vec(),
         ),
-        (&Method::GET, "/api/state") => {
+        (Method::GET, "/favicon.ico") => respond(StatusCode::OK, "image/png", FAVICON.to_vec()),
+        (Method::GET, "/api/flow") => {
+            let flow = if ctx.cfg.username.is_empty() {
+                "totp"
+            } else {
+                "password+totp"
+            };
+            respond_json(StatusCode::OK, &format!(r#"{{"flow":"{flow}"}}"#).into_bytes())
+        }
+        (Method::POST, "/api/login") => {
+            let body = read_body(req).await;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let user = v.get("username").and_then(|x| x.as_str()).unwrap_or("");
+            let pass = v.get("password").and_then(|x| x.as_str()).unwrap_or("");
+            if !ctx.password_ok(user, pass) {
+                return respond_json(StatusCode::UNAUTHORIZED, br#"{"ok":false}"#);
+            }
+            let pre = ctx.issue_pre();
+            let mut resp = respond_json(StatusCode::OK, br#"{"ok":true,"stage":"2fa"}"#);
+            resp.headers_mut().insert(
+                header::SET_COOKIE,
+                header::HeaderValue::from_str(&format!(
+                    "gbl_pre={pre}; Path=/; HttpOnly; SameSite=Strict; Max-Age=120"
+                ))
+                .unwrap(),
+            );
+            resp
+        }
+        (Method::POST, "/api/2fa") => {
+            let pre_ok = req
+                .headers()
+                .get(header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .map(|c| {
+                    c.split(';')
+                        .filter_map(|p| p.trim().split_once('='))
+                        .any(|(k, val)| k == "gbl_pre" && ctx.take_pre(val))
+                })
+                .unwrap_or(false);
+            if !pre_ok {
+                return respond_json(
+                    StatusCode::UNAUTHORIZED,
+                    br#"{"ok":false,"error":"password stage expired"}"#,
+                );
+            }
+            let body = read_body(req).await;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
+            if !crate::totp::verify(&ctx.cfg.totp_secret, code) {
+                return respond_json(StatusCode::UNAUTHORIZED, br#"{"ok":false}"#);
+            }
+            let mut resp = respond_json(StatusCode::OK, br#"{"ok":true}"#);
+            resp.headers_mut().insert(
+                header::SET_COOKIE,
+                header::HeaderValue::from_str(&format!(
+                    "gbl_auth={token}; Path=/; HttpOnly; SameSite=Strict"
+                ))
+                .unwrap(),
+            );
+            resp
+        }
+        (Method::GET, "/api/state") => {
             let body = serde_json::to_vec(&state.snapshot()).unwrap_or_else(|_| b"{}".to_vec());
             respond(StatusCode::OK, "application/json", body)
         }
-        (&Method::POST, "/api/reconnect") => {
+        (Method::POST, "/api/reconnect") => {
             state.send_control(ControlCommand::Reconnect);
-            respond(StatusCode::ACCEPTED, "application/json", br#"{"ok":true}"#.to_vec())
+            respond_json(StatusCode::ACCEPTED, br#"{"ok":true}"#)
+        }
+        (Method::GET, "/api/profile") => {
+            let body = serde_json::json!({
+                "user": whoami(),
+                "mode": current_mode(),
+                "twofa": ctx.twofa_on(),
+                "flow": if ctx.cfg.username.is_empty() { "totp" } else { "password+totp" },
+            });
+            respond_json(StatusCode::OK, &serde_json::to_vec(&body).unwrap())
+        }
+        (Method::POST, "/api/mode") => {
+            let body = read_body(req).await;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("safe");
+            if mode != "safe" && mode != "power" {
+                return respond_json(StatusCode::BAD_REQUEST, br#"{"ok":false}"#);
+            }
+            let _ = std::fs::write(mode_file(), mode);
+            state.log("info", &format!("dashboard mode set to {mode}"));
+            respond_json(StatusCode::OK, br#"{"ok":true}"#)
+        }
+        (Method::POST, "/api/self_expose") => {
+            // Self-expose is the one action that always requires authentication:
+            // with no [security] configured there is no session to prove with,
+            // so it is refused outright.
+            if !ctx.twofa_on() {
+                return respond_json(
+                    StatusCode::FORBIDDEN,
+                    br#"{"ok":false,"error":"self-expose requires 2FA: set [security] totp_secret (plus username/password) in tunnel.toml"}"#,
+                );
+            }
+            if current_mode() != "power" {
+                return respond_json(
+                    StatusCode::FORBIDDEN,
+                    br#"{"ok":false,"error":"switch to power mode first"}"#,
+                );
+            }
+            let body = read_body(req).await;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
+            if port == 0 || port > 65535 {
+                return respond_json(StatusCode::BAD_REQUEST, br#"{"ok":false,"error":"bad port"}"#);
+            }
+            let subdomain = format!("{}-self", whoami());
+            state.send_control(ControlCommand::AddTunnel {
+                subdomain: subdomain.clone(),
+                local: format!("127.0.0.1:{port}"),
+            });
+            respond_json(
+                StatusCode::OK,
+                &format!(r#"{{"ok":true,"subdomain":"{subdomain}"}}"#).into_bytes(),
+            )
         }
         _ => respond(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec()),
     }
+}
+
+async fn read_body(req: Request<Incoming>) -> Vec<u8> {
+    req.into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes().to_vec())
+        .unwrap_or_default()
 }
 
 fn respond(status: StatusCode, ctype: &str, body: Vec<u8>) -> Response<Full<Bytes>> {
@@ -68,9 +347,11 @@ fn respond(status: StatusCode, ctype: &str, body: Vec<u8>) -> Response<Full<Byte
         .status(status)
         .header("content-type", ctype)
         .body(Full::from(Bytes::from(body)))
-        .unwrap_or_else(|_| {
-            Response::new(Full::from(Bytes::from_static(b"internal error")))
-        })
+        .unwrap_or_else(|_| Response::new(Full::from(Bytes::from_static(b"internal error"))))
+}
+
+fn respond_json(status: StatusCode, body: &[u8]) -> Response<Full<Bytes>> {
+    respond(status, "application/json", body.to_vec())
 }
 
 fn tracing_like_debug(msg: &str) {

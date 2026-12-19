@@ -278,8 +278,9 @@ impl Engine {
             })
         };
 
+        let tunnels = Arc::new(std::sync::Mutex::new(tunnels_by_name));
         let deps = Arc::new(workconn::WorkDeps {
-            tunnels: Arc::new(tunnels_by_name),
+            tunnels: tunnels.clone(),
             state: state.clone(),
         });
 
@@ -353,6 +354,37 @@ impl Engine {
                             state.log("info", "reconnect requested via dashboard");
                             self.manual_reconnect = true;
                             break 'session;
+                        }
+                        Some(ControlCommand::AddTunnel { subdomain, local }) => {
+                            let proxy_name = format!("{subdomain}-http");
+                            let cfg = crate::config::TunnelConfig {
+                                subdomain: subdomain.clone(),
+                                local: local.clone(),
+                                name: Some(proxy_name.clone()),
+                                key: None,
+                                host_header_rewrite: None,
+                                port: None,
+                                enabled: true,
+                            };
+                            tunnels
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(proxy_name.clone(), cfg);
+                            let np = NewProxy {
+                                proxy_name: proxy_name.clone(),
+                                proxy_type: "http".into(),
+                                metas: None,
+                                subdomain: Some(subdomain.clone()),
+                                host_header_rewrite: None,
+                                port: None,
+                            };
+                            if let Ok(frame) = wire::encode_msg(TYPE_NEW_PROXY, &np) {
+                                if frame_tx.send(frame).is_err() {
+                                    state.log("error", "self-expose: control writer gone");
+                                } else {
+                                    state.log("info", &format!("self-exposed {subdomain} -> {local}"));
+                                }
+                            }
                         }
                         None => break 'session,
                     }

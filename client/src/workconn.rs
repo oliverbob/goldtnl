@@ -23,7 +23,7 @@ use crate::wire::{self, TYPE_NEW_WORK_CONN, TYPE_START_WORK_CONN};
 
 pub struct WorkDeps {
     /// proxy name -> tunnel config (for local endpoint lookup).
-    pub tunnels: std::sync::Arc<std::collections::HashMap<String, TunnelConfig>>,
+    pub tunnels: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, TunnelConfig>>>,
     pub state: std::sync::Arc<SharedState>,
 }
 
@@ -60,6 +60,8 @@ where
 
     let tunnel = deps
         .tunnels
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
         .get(&start.proxy_name)
         .with_context(|| format!("no tunnel configured for proxy '{}'", start.proxy_name))?
         .clone();

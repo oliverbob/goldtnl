@@ -14,6 +14,8 @@
 //! --proxy port so the config and the flag never drift apart).
 
 mod admin;
+mod term;
+mod totp;
 mod config;
 mod crypto;
 mod engine;
@@ -102,9 +104,19 @@ async fn run() -> anyhow::Result<()> {
             .parse()
             .with_context(|| format!("admin.listen '{}' must be host:port", cfg.admin.listen))?;
         let st = state.clone();
+        let token = admin::session_token_pub();
+        let token_term = token.clone();
+        let ctx = admin::AuthCtx::new(cfg.security.clone());
+        let st2 = st.clone();
         tokio::spawn(async move {
-            if let Err(e) = admin::serve(listen, st).await {
+            if let Err(e) = admin::serve(listen, st2, ctx).await {
                 eprintln!("sophia-tunnel: dashboard stopped: {e:#}");
+            }
+        });
+        let term_addr = SocketAddr::new(listen.ip(), listen.port() + 1);
+        tokio::spawn(async move {
+            if let Err(e) = term::serve(term_addr, token_term).await {
+                eprintln!("sophia-tunnel: terminal stopped: {e:#}");
             }
         });
     }

@@ -8,6 +8,9 @@ name = "gntl-tunnel"
 path = "src/main.rs"
 
 [dependencies]
+futures-util = "0.3"
+portable-pty = "0.8"
+tokio-tungstenite = "0.26"
 anyhow = "1"
 aes = "0.8"
 bytes = "1"

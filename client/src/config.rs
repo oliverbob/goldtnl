@@ -32,6 +32,10 @@ pub struct Config {
     pub admin: AdminConfig,
     #[serde(default)]
     pub tunnels: Vec<TunnelConfig>,
+
+    /// Dashboard security (2FA etc).
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -288,4 +292,20 @@ local = "2020"
         .unwrap();
         assert!(cfg.validate().is_err());
     }
+}
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct SecurityConfig {
+    /// Base32 TOTP secret; when set, the dashboard requires a 2FA code.
+    #[serde(default)]
+    pub totp_secret: String,
+    /// Dashboard username; when set, stage 1 (username+password) is required
+    /// before the TOTP stage.
+    #[serde(default)]
+    pub username: String,
+    /// Plaintext password (config file is user-private). Prefer password_sha256.
+    #[serde(default)]
+    pub password: String,
+    /// SHA-256 hex of the password; takes precedence over `password`.
+    #[serde(default)]
+    pub password_sha256: String,
 }
