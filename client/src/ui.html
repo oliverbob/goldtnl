@@ -124,7 +124,7 @@
 
 <!-- 2FA login -->
 <div class="overlay" id="loginOverlay"><div class="panel">
-  <h3>Sign in</h3>
+  <h3 id="loginTitle">Sign in</h3>
   <div id="stagePass">
     <input id="user" placeholder="username" autocomplete="username">
     <input id="pass" type="password" placeholder="password" autocomplete="current-password">
@@ -141,6 +141,18 @@
     <p class="warn">Enter the 6-digit code from your authenticator.</p>
     <input id="code" inputmode="numeric" maxlength="6" placeholder="000000">
     <div class="row"><button id="codeBtn">Unlock</button></div>
+  </div>
+</div></div>
+
+<!-- 2FA enrollment (required before self-expose) -->
+<div class="overlay" id="twofaModal"><div class="panel">
+  <h3>Setup 2FA</h3>
+  <p class="warn">Self-expose requires 2FA. Add this secret to your authenticator, then confirm with a code.</p>
+  <input id="twofaUri" readonly>
+  <input id="twofaCode" inputmode="numeric" maxlength="6" placeholder="6-digit code">
+  <div class="row">
+    <button id="twofaCancel">Cancel</button>
+    <button id="twofaGo">Confirm</button>
   </div>
 </div></div>
 
@@ -178,6 +190,8 @@ async function initLogin() {
   $("stagePass").style.display = loginFlow === "password+totp" ? "" : "none";
   $("stageTotp").style.display = loginFlow === "password+totp" ? "none" : "";
   $("stageSetup").style.display = loginFlow === "setup" ? "" : "none";
+  $("loginTitle").textContent = loginFlow === "setup" ? "Setup username and password" : "Sign in";
+  if (loginFlow === "setup") $("loginOverlay").classList.add("show");
 }
 $("setupBtn").onclick = async () => {
   const r = await fetch("/api/setup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: $("suUser").value, password: $("suPass").value, confirm: $("suPass2").value }) });
@@ -207,6 +221,7 @@ async function loadProfile() {
     const r = await fetch("/api/profile");
     if (r.status === 401) { $("loginOverlay").classList.add("show"); return null; }
     const p = await r.json();
+    twofaOn = !!p.twofa;
     $("who").textContent = p.user + (p.twofa ? " · 2FA" : "");
     $("mode").value = p.mode || "safe";
     return p;
@@ -219,8 +234,29 @@ $("mode").onchange = async () => {
 /* ---------- sophia code ---------- */
 $("opensophia").onclick = () => { window.open("http://127.0.0.1:2020", "_blank"); };
 
-/* ---------- self expose ---------- */
-$("selfexpose").onclick = () => { $("exposeOverlay").classList.add("show"); };
+/* ---------- self expose (2FA first) ---------- */
+let twofaOn = false;
+$("selfexpose").onclick = async () => {
+  if (!twofaOn) {
+    const r = await fetch("/api/2fa/enroll", { method: "POST" });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { alert(j.error || "enroll failed"); return; }
+    $("twofaUri").value = j.uri;
+    $("twofaModal").classList.add("show");
+    return;
+  }
+  $("exposeOverlay").classList.add("show");
+};
+$("twofaCancel").onclick = () => $("twofaModal").classList.remove("show");
+$("twofaGo").onclick = async () => {
+  const r = await fetch("/api/2fa/enroll_confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("twofaCode").value }) });
+  const j = await r.json().catch(() => ({}));
+  if (r.ok) {
+    twofaOn = true;
+    $("twofaModal").classList.remove("show");
+    $("exposeOverlay").classList.add("show");
+  } else alert(j.error || "bad code");
+};
 $("exposeCancel").onclick = () => $("exposeOverlay").classList.remove("show");
 $("exposeGo").onclick = async () => {
   const port = parseInt($("exposePort").value, 10);

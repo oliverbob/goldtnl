@@ -79,3 +79,22 @@ mod tests {
         assert!(!verify("", "123456"));
     }
 }
+/// Base32 (RFC 4648, no padding) for otpauth URIs.
+pub fn base32_encode(data: &[u8]) -> String {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in data {
+        acc = (acc << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHA[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHA[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}

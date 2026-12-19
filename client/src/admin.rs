@@ -36,6 +36,8 @@ pub struct AuthCtx {
     pub cfg: crate::config::SecurityConfig,
     /// pre-auth tokens (password stage passed, awaiting TOTP) -> expiry ts
     pending: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// (secret, expiry) for an in-progress 2FA enrollment
+    pending_totp: std::sync::Mutex<Option<(String, u64)>>,
 }
 
 impl AuthCtx {
@@ -43,6 +45,7 @@ impl AuthCtx {
         Arc::new(Self {
             cfg,
             pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_totp: std::sync::Mutex::new(None),
         })
     }
 
@@ -58,6 +61,17 @@ impl AuthCtx {
             }
             if !f.totp_secret.is_empty() {
                 c.totp_secret = f.totp_secret;
+            }
+        }
+        if let Some(d) = crate::db::load_cred() {
+            if !d.username.is_empty() {
+                c.username = d.username;
+            }
+            if !d.password_sha256.is_empty() {
+                c.password_sha256 = d.password_sha256;
+            }
+            if !d.totp_secret.is_empty() {
+                c.totp_secret = d.totp_secret;
             }
         }
         c
@@ -305,8 +319,42 @@ async fn handle(
             );
             resp
         }
+        (Method::POST, "/api/2fa/enroll") => {
+            use std::io::Read;
+            let mut bytes = [0u8; 20];
+            match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
+                Ok(_) => {}
+                Err(_) => return respond_json(StatusCode::INTERNAL_SERVER_ERROR, br#"{"ok":false}"#),
+            }
+            let secret = crate::totp::base32_encode(&bytes);
+            *ctx.pending_totp.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((secret.clone(), now_secs() + 300));
+            let uri = format!("otpauth://totp/gntl-tunnel?secret={secret}&issuer=gnltunnel");
+            respond_json(StatusCode::OK, &format!(r#"{{"ok":true,"secret":"{secret}","uri":"{uri}"}}"#).into_bytes())
+        }
+        (Method::POST, "/api/2fa/enroll_confirm") => {
+            let pend = ctx.pending_totp.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some((secret, exp)) = pend else {
+                return respond_json(StatusCode::UNAUTHORIZED, br#"{"ok":false,"error":"no enrollment in progress"}"#);
+            };
+            if exp < now_secs() {
+                return respond_json(StatusCode::UNAUTHORIZED, br#"{"ok":false,"error":"enrollment expired"}"#);
+            }
+            let body = read_body(req).await;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
+            if !crate::totp::verify(&secret, &code) {
+                return respond_json(StatusCode::UNAUTHORIZED, br#"{"ok":false,"error":"bad code"}"#);
+            }
+            let existing = crate::db::load_cred();
+            let (u, p) = existing.map(|c| (c.username, c.password_sha256)).unwrap_or_default();
+            crate::db::save_cred(&u, &p, &secret);
+            respond_json(StatusCode::OK, br#"{"ok":true}"#)
+        }
         (Method::POST, "/api/2fa") => {
-            let pre_ok = req
+            let need_pre = !ctx.effective().username.is_empty();
+            let pre_ok = !need_pre
+                || req
                 .headers()
                 .get(header::COOKIE)
                 .and_then(|v| v.to_str().ok())
