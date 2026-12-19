@@ -266,9 +266,10 @@ async fn handle(
             let mut h = sha2::Sha256::new();
             h.update(pass.as_bytes());
             let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            crate::db::save_cred(user, &hex, "");
             let file = crate::config::AuthFile {
                 username: user.to_string(),
-                password_sha256: hex,
+                password_sha256: hex.clone(),
                 totp_secret: String::new(),
             };
             if file.save().is_err() {
@@ -338,6 +339,12 @@ async fn handle(
             );
             resp
         }
+        (Method::GET, "/api/history") => {
+            let reqs = crate::db::recent_requests(100);
+            let evs = crate::db::recent_events(100);
+            let body = serde_json::json!({ "requests": reqs, "events": evs });
+            respond(StatusCode::OK, "application/json", serde_json::to_vec(&body).unwrap_or_default())
+        }
         (Method::GET, "/api/state") => {
             let body = serde_json::to_vec(&state.snapshot()).unwrap_or_else(|_| b"{}".to_vec());
             respond(StatusCode::OK, "application/json", body)
@@ -399,6 +406,7 @@ async fn handle(
                 return respond_json(StatusCode::BAD_REQUEST, br#"{"ok":false,"error":"bad port"}"#);
             }
             let subdomain = format!("{}-self", whoami());
+            crate::db::add_tunnel(&subdomain, &format!("127.0.0.1:{port}"), &format!("{subdomain}-http"));
             state.send_control(ControlCommand::AddTunnel {
                 subdomain: subdomain.clone(),
                 local: format!("127.0.0.1:{port}"),

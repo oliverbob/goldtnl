@@ -37,6 +37,9 @@ const MUX_WINDOW: u32 = 6 * 1024 * 1024;
 
 pub struct Engine {
     cfg: Config,
+    /// Tunnels to serve: from the local SQLite store, migrated from TOML on
+    /// first run.
+    tunnels: Vec<TunnelConfig>,
     state: Arc<SharedState>,
     control_rx: mpsc::UnboundedReceiver<ControlCommand>,
     /// Run id from the last successful login; frpc reuses it on reconnect so
@@ -51,9 +54,11 @@ impl Engine {
         cfg: Config,
         state: Arc<SharedState>,
         control_rx: mpsc::UnboundedReceiver<ControlCommand>,
+        tunnels: Vec<TunnelConfig>,
     ) -> Self {
         Self {
             cfg,
+            tunnels,
             state,
             control_rx,
             run_id: None,
@@ -221,7 +226,7 @@ impl Engine {
 
         // 6. Register every enabled tunnel.
         let mut tunnels_by_name: HashMap<String, TunnelConfig> = HashMap::new();
-        for t in &self.cfg.tunnels {
+        for t in &self.tunnels {
             if !t.enabled {
                 continue;
             }

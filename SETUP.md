@@ -111,3 +111,21 @@ Self-expose (power mode + 2FA required).
   live registrations (a client restart re-registers everything).
 - Tokens and TOTP secrets live only in the two config files above; keep them
   `600`.
+## Local SQLite store
+
+The client keeps a lightweight SQLite database at
+`~/.local/share/gntl-tunnel/gntl.db` (override with `GNTL_DB`). It holds:
+
+- `tunnels` — the tunnel list. First run migrates `[[tunnels]]` from the TOML
+  config into the DB; after that the DB is the source of truth (Self-expose
+  writes here too). Delete the DB file to fall back to TOML on next start.
+- `credentials` — dashboard username / password hash / TOTP secret created by
+  the first-run setup wizard.
+- `requests`, `events` — request and event history exposed via
+  `GET /api/history` (survives restarts).
+
+Inspect with any sqlite3 client:
+
+```sh
+sqlite3 ~/.local/share/gntl-tunnel/gntl.db 'select subdomain, local from tunnels;'
+```

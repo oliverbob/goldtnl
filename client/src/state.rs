@@ -115,6 +115,7 @@ impl SharedState {
     pub fn log(&self, level: &str, msg: impl AsRef<str>) {
         let msg = msg.as_ref();
         eprintln!("[{level}] {msg}");
+        crate::db::insert_event(now(), level, msg);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.events.push_front(Event {
             ts: now(),
@@ -165,6 +166,16 @@ impl SharedState {
     /// Record one completed tunneled HTTP exchange.
     pub fn record_request(&self, rec: ReqRecord, proxy_name: &str) {
         let (ts, req_bytes, resp_bytes) = (rec.ts, rec.req_bytes, rec.resp_bytes);
+        crate::db::insert_request(
+            ts,
+            proxy_name,
+            &rec.method,
+            &rec.target,
+            rec.status,
+            rec.duration_ms,
+            req_bytes,
+            resp_bytes,
+        );
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.requests.push_front(rec);
         inner.requests.truncate(MAX_REQUESTS);

@@ -14,6 +14,7 @@
 //! --proxy port so the config and the flag never drift apart).
 
 mod admin;
+mod db;
 mod term;
 mod totp;
 mod config;
@@ -28,6 +29,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
+use config::TunnelConfig;
 use tokio::sync::mpsc;
 
 use crate::engine::Engine;
@@ -93,8 +95,30 @@ async fn run() -> anyhow::Result<()> {
     );
 
     // ---- shared state + control channel
+    // Tunnels live in the local SQLite store; first run migrates them from
+    // the TOML config.
+    let to_rows = |rows: Vec<(String, String, String, bool)>| -> Vec<TunnelConfig> {
+        rows.into_iter()
+            .map(|(sub, local, proxy, enabled)| TunnelConfig {
+                subdomain: sub,
+                local,
+                name: Some(proxy),
+                key: None,
+                host_header_rewrite: None,
+                port: None,
+                enabled,
+            })
+            .collect()
+    };
+    let mut tunnels = to_rows(db::load_tunnels());
+    if tunnels.is_empty() && !cfg.tunnels.is_empty() {
+        for t in &cfg.tunnels {
+            db::add_tunnel(&t.subdomain, &t.local, &t.proxy_name());
+        }
+        tunnels = to_rows(db::load_tunnels());
+    }
     let (control_tx, control_rx) = mpsc::unbounded_channel::<ControlCommand>();
-    let state = Arc::new(SharedState::new(&cfg.tunnels, control_tx, cfg.server_addr()));
+    let state = Arc::new(SharedState::new(&tunnels, control_tx, cfg.server_addr()));
 
     // ---- dashboard (ngrok-style admin server, loopback by default)
     if cfg.admin.enabled {
@@ -122,7 +146,7 @@ async fn run() -> anyhow::Result<()> {
     }
 
     // ---- engine (runs forever: session + reconnect loop)
-    let mut engine = Engine::new(cfg, state, control_rx);
+    let mut engine = Engine::new(cfg, state, control_rx, tunnels);
     engine.run().await;
     Ok(())
 }
