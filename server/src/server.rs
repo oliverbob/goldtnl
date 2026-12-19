@@ -358,82 +358,253 @@ async fn vhost_serve(port: u16, registry: Arc<std::sync::Mutex<Registry>>) -> Re
     }
 }
 
-async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Registry>>) -> Result<()> {
-    // Read request head (up to the blank line), cap 64 KiB.
-    let mut head = Vec::with_capacity(1024);
-    let mut buf = [0u8; 4096];
+struct ParsedReq {
+    /// Raw request head including the terminating blank line.
+    raw: Vec<u8>,
+    /// Body bytes still expected from the browser (Content-Length).
+    body_left: usize,
+    subdomain: String,
+    keep_alive: bool,
+}
+
+/// Read one request head. Ok(None) on clean EOF / oversize garbage.
+async fn read_request_head(sock: &mut TcpStream) -> Result<Option<ParsedReq>> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let head_end;
     loop {
-        let n = sock.read(&mut buf).await?;
-        if n == 0 {
-            bail!("client closed before head complete");
-        }
-        head.extend_from_slice(&buf[..n]);
-        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 65536 {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            head_end = p + 4;
             break;
         }
+        let n = sock.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 65536 {
+            return Ok(None);
+        }
     }
-    let split = head
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .context("no head terminator")?;
-    let head_end = split + 4;
-    let head_str = String::from_utf8_lossy(&head[..split]).into_owned();
-    let mut body = head[head_end..].to_vec();
 
-    let mut host = String::new();
-    let mut content_length: usize = 0;
-    for line in head_str.lines().skip(1) {
-        let (name, value) = line.split_once(':').context("bad header line")?;
+    let mut body_left = 0usize;
+    let mut keep_alive = true;
+    let mut sub = String::new();
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    for (i, line) in head.lines().enumerate() {
+        if i == 0 {
+            continue;
+        }
+        let (name, value) = match line.split_once(':') {
+            Some(x) => x,
+            None => continue,
+        };
         match name.trim().to_ascii_lowercase().as_str() {
-            "host" => host = value.trim().to_string(),
-            "content-length" => content_length = value.trim().parse().unwrap_or(0),
+            "host" => {
+                sub = value
+                    .trim()
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+            }
+            "content-length" => body_left = value.trim().parse().unwrap_or(0),
+            "connection" => {
+                if value.trim().eq_ignore_ascii_case("close") {
+                    keep_alive = false;
+                }
+            }
             _ => {}
         }
     }
-    let sub = host
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let entry = registry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&sub);
-    let Some(entry) = entry else {
-        write_response(&mut sock, 502, "no tunnel for this host").await;
-        return Ok(());
-    };
+    // Bytes after the head are already body.
+    let surplus = buf.len() - head_end;
+    body_left = body_left.saturating_sub(surplus);
+    Ok(Some(ParsedReq {
+        raw: buf[..head_end].to_vec(),
+        body_left,
+        subdomain: sub,
+        keep_alive,
+    }))
+}
 
-    // Fetch a work stream for this proxy.
-    let (tx, rx) = oneshot::channel();
-    if entry
-        .work_tx
-        .send(WorkRequest {
-            proxy_name: entry.proxy_name.clone(),
-            reply: tx,
-        })
-        .is_err()
-    {
-        write_response(&mut sock, 502, "tunnel session gone").await;
-        return Ok(());
-    }
-    let mut stream = match tokio::time::timeout(Duration::from_secs(15), rx).await {
-        Ok(Ok(Ok(s))) => s,
-        _ => {
-            write_response(&mut sock, 502, "work stream unavailable").await;
-            return Ok(());
+/// Pump one upstream response back to the browser. Returns whether the
+/// connection may be reused for another request (keep-alive).
+async fn pump_response(stream: &mut Stream, sock: &mut TcpStream) -> Result<bool> {
+    let mut pending: Vec<u8> = Vec::with_capacity(8 * 1024);
+    let mut chunk = [0u8; 32 * 1024];
+    let head_end: usize;
+    loop {
+        if let Some(p) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+            break;
         }
-    };
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        pending.extend_from_slice(&chunk[..n]);
+        if pending.len() > 4 * 1024 * 1024 {
+            return Ok(false);
+        }
+    }
+    let head_end = pending
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("head terminator vanished")?;
+    let head_end = head_end + 4;
+    let head = String::from_utf8_lossy(&pending[..head_end]).into_owned();
 
-    // Forward head + body bytes we already have, then the rest of the body.
-    let mut forward = head[..head_end].to_vec();
-    forward.extend_from_slice(&body);
-    if body.len() < content_length {
-        let mut need = content_length - body.len();
-        while need > 0 {
+    let mut lines = head.lines();
+    let status = lines.next().unwrap_or("");
+    let http11 = status.contains("HTTP/1.1");
+    let mut pending_clen: Option<usize> = None;
+    let mut chunked = false;
+    for l in lines {
+        let (n, v) = match l.split_once(':') {
+            Some(x) => x,
+            None => continue,
+        };
+        let (n, v) = (n.trim().to_ascii_lowercase(), v.trim().to_string());
+        match n.as_str() {
+            "content-length" => {
+                if let Ok(c) = v.parse::<usize>() {
+                    pending_clen = Some(c);
+                }
+            }
+            "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
+            "connection" => {}
+            _ => {}
+        }
+    }
+
+    sock.write_all(&pending[..head_end]).await?;
+    let mut have = pending[head_end..].to_vec();
+
+    let keep;
+    if chunked {
+        // Forward chunks until the terminal 0-size chunk.
+        loop {
+            loop {
+                if let Some(pos) = have.windows(2).position(|w| w == b"\r\n") {
+                    let line = String::from_utf8_lossy(&have[..pos]).trim().to_string();
+                    let size = usize::from_str_radix(line.split(';').next().unwrap_or("0").trim(), 16).unwrap_or(0);
+                    if size == 0 {
+                        // terminal chunk: consume its trailing CRLF then done
+                        have = have[pos + 2..].to_vec();
+                        while have.len() < 2 {
+                            let n = stream.read(&mut chunk).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            have.extend_from_slice(&chunk[..n]);
+                        }
+                        sock.write_all(&have).await?;
+                        have.clear();
+                        break;
+                    }
+                    let take = pos + 2 + size + 2;
+                    while have.len() < take {
+                        let n = stream.read(&mut chunk).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        have.extend_from_slice(&chunk[..n]);
+                    }
+                    sock.write_all(&have[..take]).await?;
+                    have = have[take..].to_vec();
+                } else {
+                    let n = stream.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    have.extend_from_slice(&chunk[..n]);
+                }
+            }
+            break;
+        }
+        keep = http11;
+    } else if let Some(clen) = pending_clen {
+        let mut remaining = clen;
+        while remaining > 0 {
+            let take = remaining.min(have.len());
+            if take > 0 {
+                sock.write_all(&have[..take]).await?;
+                have = have[take..].to_vec();
+                remaining -= take;
+                continue;
+            }
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            have.clear();
+            have.extend_from_slice(&chunk[..n.min(remaining)]);
+            remaining -= n.min(remaining);
+        }
+        keep = http11;
+    } else {
+        // No length, no chunking: read to EOF (close-delimited).
+        loop {
+            if !have.is_empty() {
+                sock.write_all(&have).await?;
+                have.clear();
+            }
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            have.extend_from_slice(&chunk[..n]);
+        }
+        keep = false;
+    }
+    let conn_close = head.to_ascii_lowercase().contains("connection: close");
+    Ok(keep && !conn_close)
+}
+
+async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Registry>>) -> Result<()> {
+    // One vhost connection may carry several keep-alive requests; the work
+    // stream is a raw pipe, so it is reused across them like a pooled
+    // reverse-proxy upstream connection.
+    let mut work: Option<Stream> = None;
+    loop {
+        let head = match tokio::time::timeout(Duration::from_secs(120), read_request_head(&mut sock)).await {
+            Ok(Ok(Some(h))) => h,
+            _ => break,
+        };
+        let entry = registry.lock().unwrap_or_else(|e| e.into_inner()).get(&head.subdomain);
+        let Some(entry) = entry else {
+            write_response(&mut sock, 502, "no tunnel for this host").await;
+            return Ok(());
+        };
+        if work.is_none() {
+            let (tx, rx) = oneshot::channel();
+            if entry
+                .work_tx
+                .send(WorkRequest {
+                    proxy_name: entry.proxy_name.clone(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                write_response(&mut sock, 502, "tunnel session gone").await;
+                return Ok(());
+            }
+            work = match tokio::time::timeout(Duration::from_secs(15), rx).await {
+                Ok(Ok(Ok(s))) => Some(s),
+                _ => {
+                    write_response(&mut sock, 502, "work stream unavailable").await;
+                    return Ok(());
+                }
+            };
+        }
+        let stream = work.as_mut().expect("work stream");
+        stream.write_all(&head.raw).await?;
+        let mut left = head.body_left;
+        while left > 0 {
+            let mut buf = [0u8; 32 * 1024];
             let n = tokio::time::timeout(Duration::from_secs(30), sock.read(&mut buf))
                 .await
                 .ok()
@@ -442,33 +613,21 @@ async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Regist
             if n == 0 {
                 break;
             }
-            let take = n.min(need);
-            forward.extend_from_slice(&buf[..take]);
-            need -= take;
+            let take = n.min(left);
+            stream.write_all(&buf[..take]).await?;
+            left -= take;
+        }
+        let keep = match tokio::time::timeout(Duration::from_secs(120), pump_response(stream, &mut sock)).await {
+            Ok(Ok(k)) => k,
+            _ => false,
+        };
+        if !keep || !head.keep_alive {
+            break;
         }
     }
-    stream.write_all(&forward).await?;
-    stream.flush().await.ok();
-
-    // Pump the response back until the stream goes quiet or the client hangs up.
-    let mut rbuf = vec![0u8; 32 * 1024];
-    loop {
-        match tokio::time::timeout(RESP_IDLE, stream.read(&mut rbuf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(n)) => {
-                if sock.write_all(&rbuf[..n]).await.is_err() {
-                    break;
-                }
-                sock.flush().await.ok();
-            }
-            _ => break,
-        }
-    }
-    let _ = stream.shutdown().await;
     let _ = sock.shutdown().await;
     Ok(())
 }
-
 async fn write_response(sock: &mut TcpStream, code: u16, msg: &str) {
     let body = format!("{{\"error\":{msg:?}}}");
     let reason = if code == 502 { "Bad Gateway" } else { "Error" };

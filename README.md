@@ -44,3 +44,10 @@ cipher shape) so the wire stays opaque even on a shared port.
 Yes — as a TCP tunnel (`port =` a spare server port, `local =` the ssh
 daemon's port). No special mode needed: ssh is just TCP. Keep sshd on the
 box bound to loopback, reach it only through the tunnel, and prefer keys.
+
+## Fast large pages
+
+The vhost is a real reverse proxy, not a request-per-connection shim: HTTP
+keep-alive connections are served on a single reused work stream (pooled),
+responses are framed by Content-Length / chunked decoding, and large pages
+stop paying a tunnel handshake per asset.

@@ -117,3 +117,10 @@ any mix of HTTP subdomains and TCP ports.
 The server prints `tls cert sha256` at startup. Clients may set
 `tls.pin_sha256`; the handshake then accepts only that exact certificate DER
 (strong two-party trust, no CA chain). Server requires TLS 1.2+ by default.
+
+## Vhost performance
+
+Work streams are pooled per browser connection: one vhost TCP connection may
+carry many keep-alive requests over a single work stream (raw pipe), with
+Content-Length/chunked-aware response framing. Large pages no longer pay a
+work-connection handshake per asset.
