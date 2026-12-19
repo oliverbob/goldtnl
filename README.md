@@ -51,3 +51,9 @@ The vhost is a real reverse proxy, not a request-per-connection shim: HTTP
 keep-alive connections are served on a single reused work stream (pooled),
 responses are framed by Content-Length / chunked decoding, and large pages
 stop paying a tunnel handshake per asset.
+
+## License
+
+Ginto Business License (GBL) v1.0 — see [LICENSE](LICENSE). Source-available;
+free for non-qualifying entities (annual gross revenue ≤ $100,000.00 USD).
+Qualifying companies require a commercial license from the Licensor.

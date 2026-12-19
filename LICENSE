@@ -1,0 +1,79 @@
+GINTO BUSINESS LICENSE (GBL) v1.0
+=================================
+
+Based on the Business Source License 1.1, as modified.
+Copyright (c) 2026 Ginto (silverqueen.pro). All rights reserved.
+
+1. Definitions.
+
+"License" refers to this license, the Ginto Business License v1.0.
+
+"Licensor" refers to Ginto (silverqueen.pro), the entity that makes the
+Software available.
+
+"Software" refers to the goldtnl tunnel server, the goldtnl tunnel client,
+and their source code and derivatives, as distributed or made available by
+the Licensor.
+
+"You" or "Your" refers to the individual or legal entity exercising
+permissions under this License.
+
+"Use" means any use of the Software, including production use.
+
+"Qualifying Entity" means any company, corporation, partnership, or other
+organization — and any natural person acting in a commercial capacity on
+its behalf or for its benefit — whose annual gross revenue exceeds One
+Hundred Thousand United States Dollars ($100,000.00 USD), or which derives
+gross revenue exceeding $100,000.00 USD from any product, service, or
+operation in which the Software is used.
+
+2. Grant.
+
+Subject to the terms of this License, the Licensor grants You a
+worldwide, royalty-free, non-transferable right to Use the Software,
+provided that:
+
+2.1. Small entities. Use by or on behalf of any person or entity that is
+NOT a Qualifying Entity is permitted for any purpose, including production
+use.
+
+2.2. Qualifying entities. Any Use of the Software by a Qualifying Entity,
+other than evaluation, testing, or development not connected to
+revenue-generating activity, requires a separate commercial license granted
+in writing by the Licensor. Contact the Licensor via the contact address
+published at silverqueen.pro for commercial licensing terms.
+
+3. No additional use grant.
+
+No additional use grant is made. The Licensor may, at any time, grant
+written exceptions.
+
+4. Restrictions.
+
+This License does not grant permission to use the Licensor's trade names,
+trademarks, or service marks ("silverqueen", "ginto", "goldtnl"), except
+reasonable and customary use in describing the origin of the Software.
+
+5. Termination.
+
+If You breach this License, all permissions granted to You terminate, and
+You must cease all Use and distribution of the Software. Termination does
+not affect the Licensor's right to pursue remedies for the breach. For a
+Qualifying Entity, production Use without a commercial license is a breach.
+
+6. No warranty; limitation of liability.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL
+THE LICENSOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+7. Miscellaneous.
+
+This License is governed by the laws applicable at the Licensor's principal
+place of business, without regard to conflict-of-law rules. If any
+provision is held unenforceable, the remainder continues in effect. Future
+versions of the Software may be offered under updated License versions; the
+version accompanying a copy of the Software governs that copy.
