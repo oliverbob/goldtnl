@@ -365,6 +365,8 @@ struct ParsedReq {
     body_left: usize,
     subdomain: String,
     keep_alive: bool,
+    /// Client accepts gzip responses.
+    accept_gzip: bool,
 }
 
 /// Read one request head. Ok(None) on clean EOF / oversize garbage.
@@ -389,6 +391,7 @@ async fn read_request_head(sock: &mut TcpStream) -> Result<Option<ParsedReq>> {
 
     let mut body_left = 0usize;
     let mut keep_alive = true;
+    let mut accept_gzip = false;
     let mut sub = String::new();
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
     for (i, line) in head.lines().enumerate() {
@@ -412,6 +415,9 @@ async fn read_request_head(sock: &mut TcpStream) -> Result<Option<ParsedReq>> {
                     .to_ascii_lowercase();
             }
             "content-length" => body_left = value.trim().parse().unwrap_or(0),
+            "accept-encoding" => {
+                accept_gzip = value.to_ascii_lowercase().contains("gzip");
+            }
             "connection" => {
                 if value.trim().eq_ignore_ascii_case("close") {
                     keep_alive = false;
@@ -420,7 +426,6 @@ async fn read_request_head(sock: &mut TcpStream) -> Result<Option<ParsedReq>> {
             _ => {}
         }
     }
-    // Bytes after the head are already body.
     let surplus = buf.len() - head_end;
     body_left = body_left.saturating_sub(surplus);
     Ok(Some(ParsedReq {
@@ -428,17 +433,32 @@ async fn read_request_head(sock: &mut TcpStream) -> Result<Option<ParsedReq>> {
         body_left,
         subdomain: sub,
         keep_alive,
+        accept_gzip,
     }))
 }
 
-/// Pump one upstream response back to the browser. Returns whether the
-/// connection may be reused for another request (keep-alive).
-async fn pump_response(stream: &mut Stream, sock: &mut TcpStream) -> Result<bool> {
+fn compressible(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    ct.starts_with("text/")
+        || ct.contains("json")
+        || ct.contains("javascript")
+        || ct.contains("xml")
+        || ct.contains("svg")
+        || ct.contains("css")
+        || ct.contains("markdown")
+}
+
+/// Pump one upstream response back to the browser, gzipping text bodies when
+/// the client accepts it. Returns whether the connection may be reused.
+async fn pump_response(
+    stream: &mut Stream,
+    sock: &mut TcpStream,
+    accept_gzip: bool,
+) -> Result<bool> {
     let mut pending: Vec<u8> = Vec::with_capacity(8 * 1024);
     let mut chunk = [0u8; 32 * 1024];
-    let head_end: usize;
     loop {
-        if let Some(p) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+        if pending.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         let n = stream.read(&mut chunk).await?;
@@ -453,15 +473,19 @@ async fn pump_response(stream: &mut Stream, sock: &mut TcpStream) -> Result<bool
     let head_end = pending
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .context("head terminator vanished")?;
-    let head_end = head_end + 4;
+        .context("head terminator vanished")?
+        + 4;
     let head = String::from_utf8_lossy(&pending[..head_end]).into_owned();
 
     let mut lines = head.lines();
     let status = lines.next().unwrap_or("");
     let http11 = status.contains("HTTP/1.1");
+    let is_101 = status.contains("101");
     let mut pending_clen: Option<usize> = None;
     let mut chunked = false;
+    let mut already_encoded = false;
+    let mut conn_close = false;
+    let mut ctype = String::new();
     for l in lines {
         let (n, v) = match l.split_once(':') {
             Some(x) => x,
@@ -475,93 +499,125 @@ async fn pump_response(stream: &mut Stream, sock: &mut TcpStream) -> Result<bool
                 }
             }
             "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
-            "connection" => {}
+            "content-encoding" => already_encoded = true,
+            "content-type" => ctype = v.trim().to_string(),
+            "connection" => conn_close = v.to_ascii_lowercase().contains("close"),
             _ => {}
         }
     }
 
-    sock.write_all(&pending[..head_end]).await?;
-    let mut have = pending[head_end..].to_vec();
+    // Collect the body (framed), capped; big bodies skip compression.
+    const CAP: usize = 16 * 1024 * 1024;
+    let mut body: Vec<u8> = Vec::with_capacity(pending_clen.unwrap_or(4096).min(CAP));
+    let mut too_big = false;
+    let mut rest = pending[head_end..].to_vec();
 
-    let keep;
     if chunked {
-        // Forward chunks until the terminal 0-size chunk.
         loop {
-            loop {
-                if let Some(pos) = have.windows(2).position(|w| w == b"\r\n") {
-                    let line = String::from_utf8_lossy(&have[..pos]).trim().to_string();
-                    let size = usize::from_str_radix(line.split(';').next().unwrap_or("0").trim(), 16).unwrap_or(0);
-                    if size == 0 {
-                        // terminal chunk: consume its trailing CRLF then done
-                        have = have[pos + 2..].to_vec();
-                        while have.len() < 2 {
-                            let n = stream.read(&mut chunk).await?;
-                            if n == 0 {
-                                break;
-                            }
-                            have.extend_from_slice(&chunk[..n]);
-                        }
-                        sock.write_all(&have).await?;
-                        have.clear();
-                        break;
-                    }
-                    let take = pos + 2 + size + 2;
-                    while have.len() < take {
+            let pos = match rest.windows(2).position(|w| w == b"\r\n") {
+                Some(p) => p,
+                None => {
+                    let need = rest.len() + 4096;
+                    while rest.len() < need {
                         let n = stream.read(&mut chunk).await?;
                         if n == 0 {
                             break;
                         }
-                        have.extend_from_slice(&chunk[..n]);
+                        rest.extend_from_slice(&chunk[..n]);
                     }
-                    sock.write_all(&have[..take]).await?;
-                    have = have[take..].to_vec();
-                } else {
-                    let n = stream.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    have.extend_from_slice(&chunk[..n]);
+                    continue;
                 }
+            };
+            let line = String::from_utf8_lossy(&rest[..pos]).trim().to_string();
+            let size = usize::from_str_radix(line.split(';').next().unwrap_or("0").trim(), 16)
+                .unwrap_or(0);
+            if size == 0 {
+                break;
             }
-            break;
+            let need = pos + 2 + size + 2;
+            while rest.len() < need {
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                rest.extend_from_slice(&chunk[..n]);
+            }
+            body.extend_from_slice(&rest[pos + 2..pos + 2 + size]);
+            rest = rest[pos + 2 + size + 2..].to_vec();
+            if body.len() > CAP {
+                too_big = true;
+                break;
+            }
         }
-        keep = http11;
     } else if let Some(clen) = pending_clen {
-        let mut remaining = clen;
-        while remaining > 0 {
-            let take = remaining.min(have.len());
-            if take > 0 {
-                sock.write_all(&have[..take]).await?;
-                have = have[take..].to_vec();
-                remaining -= take;
+        if !rest.is_empty() {
+            let take = rest.len().min(clen);
+            body.extend_from_slice(&rest[..take]);
+            rest = rest[take..].to_vec();
+        }
+        while body.len() < clen {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n.min(clen - body.len())]);
+            if body.len() > CAP {
+                too_big = true;
+                break;
+            }
+        }
+    } else {
+        body.extend_from_slice(&rest);
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+            if body.len() > CAP {
+                too_big = true;
+                break;
+            }
+        }
+    }
+
+    // Decide compression.
+    let want_gz = accept_gzip
+        && !is_101
+        && !already_encoded
+        && !too_big
+        && body.len() >= 512
+        && compressible(&ctype);
+    if want_gz {
+        let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 4), flate2::Compression::default());
+        use std::io::Write;
+        gz.write_all(&body)?;
+        let gz = gz.finish()?;
+        // Rewrite head: drop content-length, add encoding + new length.
+        let mut new_head = Vec::with_capacity(head_end + 64);
+        for line in head.lines() {
+            if line.is_empty() {
                 continue;
             }
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
+            let ll = line.to_ascii_lowercase();
+            if ll.starts_with("content-length:") || ll.starts_with("transfer-encoding:") {
+                continue;
             }
-            have.clear();
-            have.extend_from_slice(&chunk[..n.min(remaining)]);
-            remaining -= n.min(remaining);
+            new_head.extend_from_slice(line.as_bytes());
+            new_head.extend_from_slice(b"\r\n");
         }
-        keep = http11;
-    } else {
-        // No length, no chunking: read to EOF (close-delimited).
-        loop {
-            if !have.is_empty() {
-                sock.write_all(&have).await?;
-                have.clear();
-            }
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            have.extend_from_slice(&chunk[..n]);
-        }
-        keep = false;
+        new_head.extend_from_slice(b"content-encoding: gzip\r\n");
+        new_head.extend_from_slice(
+            format!("content-length: {}\r\n\r\n", gz.len()).as_bytes(),
+        );
+        sock.write_all(&new_head).await?;
+        sock.write_all(&gz).await?;
+        return Ok(http11 && !conn_close);
     }
-    let conn_close = head.to_ascii_lowercase().contains("connection: close");
-    Ok(keep && !conn_close)
+
+    sock.write_all(&pending[..head_end]).await?;
+    sock.write_all(&body).await?;
+    Ok(http11 && !conn_close)
 }
 
 async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Registry>>) -> Result<()> {
@@ -617,7 +673,7 @@ async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Regist
             stream.write_all(&buf[..take]).await?;
             left -= take;
         }
-        let keep = match tokio::time::timeout(Duration::from_secs(120), pump_response(stream, &mut sock)).await {
+        let keep = match tokio::time::timeout(Duration::from_secs(120), pump_response(stream, &mut sock, head.accept_gzip)).await {
             Ok(Ok(k)) => k,
             _ => false,
         };

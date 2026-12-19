@@ -124,3 +124,12 @@ Work streams are pooled per browser connection: one vhost TCP connection may
 carry many keep-alive requests over a single work stream (raw pipe), with
 Content-Length/chunked-aware response framing. Large pages no longer pay a
 work-connection handshake per asset.
+
+## Auto-compression
+
+The vhost compresses every response that can be compressed: if the upstream
+didn't already encode the body and the client sent `Accept-Encoding: gzip`,
+the server gzips text-ish bodies (skips images/fonts/video/audio and
+already-encoded streams) and rewrites the headers. Upstream brotli (the
+harness compresses with br) passes through untouched. Large bodies >16 MiB
+pass through uncompressed to bound memory.
