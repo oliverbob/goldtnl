@@ -320,6 +320,12 @@ async fn handle(
             resp
         }
         (Method::POST, "/api/2fa/enroll") => {
+            if ctx.twofa_on() {
+                return respond_json(
+                    StatusCode::CONFLICT,
+                    br#"{"ok":false,"error":"2FA already enrolled"}"#,
+                );
+            }
             use std::io::Read;
             let mut bytes = [0u8; 20];
             match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {

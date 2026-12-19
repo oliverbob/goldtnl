@@ -215,6 +215,12 @@ $("codeBtn").onclick = async () => {
   else $("code").value = "";
 };
 $("code").addEventListener("keydown", (e) => { if (e.key === "Enter") $("codeBtn").click(); });
+for (const id of ["user", "pass"]) {
+  $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("loginBtn").click(); });
+}
+for (const id of ["suUser", "suPass", "suPass2"]) {
+  $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("setupBtn").click(); });
+}
 initLogin();
 
 /* ---------- profile / mode ---------- */
@@ -239,6 +245,11 @@ $("opensophia").onclick = () => { window.open("http://127.0.0.1:2020", "_blank")
 /* ---------- self expose (2FA first) ---------- */
 let twofaOn = false;
 $("selfexpose").onclick = async () => {
+  // refresh enrollment state (may have changed since page load)
+  try {
+    const pr = await fetch("/api/profile");
+    if (pr.ok) twofaOn = !!(await pr.json()).twofa;
+  } catch (e) {}
   $("exposeCode").style.display = twofaOn ? "" : "none";
   if (!twofaOn) {
     const r = await fetch("/api/2fa/enroll", { method: "POST" });
