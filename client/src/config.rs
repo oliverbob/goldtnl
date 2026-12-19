@@ -52,6 +52,11 @@ pub struct TlsConfig {
     /// SNI / certificate name; defaults to the server host.
     #[serde(default)]
     pub server_name: String,
+    /// Strong TLS: hex SHA-256 of the server certificate DER (the server
+    /// prints it at startup). When set, the handshake only accepts that
+    /// exact certificate — pinning beats CAs for a two-party system.
+    #[serde(default)]
+    pub pin_sha256: String,
 }
 
 impl Default for TlsConfig {
@@ -61,6 +66,7 @@ impl Default for TlsConfig {
             verify: false,
             ca_file: String::new(),
             server_name: String::new(),
+            pin_sha256: String::new(),
         }
     }
 }
@@ -116,6 +122,8 @@ impl Default for AdminConfig {
 #[serde(deny_unknown_fields)]
 pub struct TunnelConfig {
     /// Public subdomain: https://<subdomain>.<frps vhost domain>.
+    /// Omit in tcp mode (when `port` is set).
+    #[serde(default)]
     pub subdomain: String,
     /// Local endpoint to expose, "host:port".
     pub local: String,
@@ -129,15 +137,25 @@ pub struct TunnelConfig {
     /// Host header frps rewrites to before forwarding (optional).
     #[serde(default)]
     pub host_header_rewrite: Option<String>,
+    /// Optional dedicated server-side TCP port (tcp mode, like frp's
+    /// remote_port): the server binds this port and forwards raw bytes to
+    /// `local` over the tunnel. Use for ssh, databases, anything non-HTTP.
+    /// When unset the tunnel is served as an HTTP vhost subdomain.
+    #[serde(default)]
+    pub port: Option<u16>,
     #[serde(default = "yes")]
     pub enabled: bool,
 }
 
 impl TunnelConfig {
     pub fn proxy_name(&self) -> String {
-        self.name
-            .clone()
-            .unwrap_or_else(|| format!("{}-http", self.subdomain))
+        self.name.clone().unwrap_or_else(|| {
+            if self.port.is_some() {
+                format!("tcp-{}", self.port.unwrap_or(0))
+            } else {
+                format!("{}-http", self.subdomain)
+            }
+        })
     }
 }
 
@@ -178,8 +196,8 @@ impl Config {
         let mut seen_subs = std::collections::HashSet::new();
         for t in &self.tunnels {
             anyhow::ensure!(
-                !t.subdomain.trim().is_empty(),
-                "config: tunnel with empty subdomain"
+                t.port.is_some() || !t.subdomain.trim().is_empty(),
+                "config: tunnel with empty subdomain (set `subdomain` or a tcp `port`)"
             );
             anyhow::ensure!(
                 t.local.contains(':'),
@@ -191,11 +209,13 @@ impl Config {
                 "config: duplicate proxy name `{}`",
                 t.proxy_name()
             );
-            anyhow::ensure!(
-                seen_subs.insert(t.subdomain.clone()),
-                "config: duplicate subdomain `{}`",
-                t.subdomain
-            );
+            if t.port.is_none() {
+                anyhow::ensure!(
+                    seen_subs.insert(t.subdomain.clone()),
+                    "config: duplicate subdomain `{}`",
+                    t.subdomain
+                );
+            }
         }
         Ok(())
     }

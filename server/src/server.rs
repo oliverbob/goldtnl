@@ -40,6 +40,8 @@ pub struct Config {
     pub bind_addr: String,
     pub bind_port: u16,
     pub vhost_port: u16,
+    /// Address tcp-mode proxies bind (default 127.0.0.1; expose deliberately).
+    pub proxy_bind: String,
     pub token: String,
 }
 
@@ -85,11 +87,13 @@ pub async fn run(cfg: Config, tls: Option<Arc<tokio_rustls::TlsAcceptor>>) -> Re
         cfg.vhost_port,
         tls.is_some()
     );
+    let proxy_bind = cfg.proxy_bind.clone();
     loop {
         let (tcp, peer) = listener.accept().await?;
         let reg = registry.clone();
         let tls = tls.clone();
         let token = cfg.token.clone();
+        let pb = proxy_bind.clone();
         tokio::spawn(async move {
             match tls {
                 Some(acc) => {
@@ -100,12 +104,12 @@ pub async fn run(cfg: Config, tls: Option<Arc<tokio_rustls::TlsAcceptor>>) -> Re
                             return;
                         }
                     };
-                    if let Err(e) = handle_conn(tls_stream, token, reg).await {
+                    if let Err(e) = handle_conn(tls_stream, token, reg, pb).await {
                         eprintln!("[sophia-frps] connection from {peer}: {e:#}");
                     }
                 }
                 None => {
-                    if let Err(e) = handle_conn(tcp, token, reg).await {
+                    if let Err(e) = handle_conn(tcp, token, reg, pb).await {
                         eprintln!("[sophia-frps] connection from {peer}: {e:#}");
                     }
                 }
@@ -118,6 +122,7 @@ async fn handle_conn<S>(
     stream: S,
     token: String,
     registry: Arc<std::sync::Mutex<Registry>>,
+    proxy_bind: String,
 ) -> Result<()>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
@@ -190,6 +195,7 @@ where
 
     // ---- control reader loop ----
     let mut my_subdomains: Vec<String> = Vec::new();
+    let (alive_tx, mut alive_rx) = tokio::sync::watch::channel(true);
     loop {
         let mut head = [0u8; 9];
         if reader.read_exact(&mut head).await.is_err() {
@@ -207,18 +213,31 @@ where
         match typ {
             TYPE_NEW_PROXY => {
                 let np: NewProxy = serde_json::from_slice(&body)?;
-                let sub = np.subdomain.clone().unwrap_or_default();
                 let entry = Arc::new(Entry {
                     proxy_name: np.proxy_name.clone(),
                     run_id: run_id.clone(),
                     work_tx: wt_tx.clone(),
                 });
-                {
-                    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
-                    reg.entries.insert(sub.clone(), entry);
+                if let Some(p) = np.port {
+                    // tcp mode: dedicated server port, raw splice to client.
+                    eprintln!("[sophia-frps] proxy '{}' tcp on {proxy_bind}:{p}", np.proxy_name);
+                    let pb = proxy_bind.clone();
+                    let entry = entry.clone();
+                    let rx = alive_rx.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = tcp_proxy(pb, p, entry, rx).await {
+                            eprintln!("[sophia-frps] tcp proxy {p}: {e:#}");
+                        }
+                    });
+                } else {
+                    let sub = np.subdomain.clone().unwrap_or_default();
+                    eprintln!("[sophia-frps] proxy '{}' registered as {sub}", np.proxy_name);
+                    {
+                        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        reg.entries.insert(sub.clone(), entry);
+                    }
+                    my_subdomains.push(sub);
                 }
-                my_subdomains.push(sub.clone());
-                eprintln!("[sophia-frps] proxy '{}' registered as {sub}", np.proxy_name);
                 let resp = serde_json::json!({"proxy_name": np.proxy_name, "error": ""});
                 let _ = ctl_tx.send(encode_msg(TYPE_NEW_PROXY_RESP, &resp)?);
             }
@@ -231,7 +250,8 @@ where
         }
     }
 
-    // Session over: unregister our proxies.
+    // Session over: unregister our proxies and stop tcp listeners.
+    let _ = alive_tx.send(false);
     {
         let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
         for sub in &my_subdomains {
@@ -458,4 +478,51 @@ async fn write_response(sock: &mut TcpStream, code: u16, msg: &str) {
     );
     let _ = sock.write_all(resp.as_bytes()).await;
     let _ = sock.shutdown().await;
+}
+
+/// Tcp-mode proxy: bind `port`, and for each inbound connection open a work
+/// connection to the tunnel session and splice bytes both ways.
+async fn tcp_proxy(
+    bind_addr: String,
+    port: u16,
+    entry: Arc<Entry>,
+    mut alive: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let listener = TcpListener::bind((bind_addr.as_str(), port)).await?;
+    loop {
+        tokio::select! {
+            _ = alive.changed() => {
+                if !*alive.borrow() {
+                    return Ok(());
+                }
+            }
+            accepted = listener.accept() => {
+                let (conn, peer) = accepted?;
+                let entry = entry.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = tcp_conn(conn, peer, entry).await {
+                        eprintln!("[sophia-frps] tcp {peer}: {e:#}");
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn tcp_conn(mut conn: tokio::net::TcpStream, peer: std::net::SocketAddr, entry: Arc<Entry>) -> Result<()> {
+    let (tx, rx) = oneshot::channel();
+    entry.work_tx.send(WorkRequest {
+        proxy_name: entry.proxy_name.clone(),
+        reply: tx,
+    })?;
+    let mut stream = match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        Ok(Ok(Ok(s))) => s,
+        _ => bail!("work stream unavailable for {peer}"),
+    };
+    let (mut cr, mut cw) = tokio::io::split(conn);
+    let (mut sr, mut sw) = tokio::io::split(stream);
+    let t1 = tokio::spawn(async move { tokio::io::copy(&mut cr, &mut sw).await });
+    let t2 = tokio::spawn(async move { tokio::io::copy(&mut sr, &mut cw).await });
+    let _ = tokio::try_join!(t1, t2);
+    Ok(())
 }

@@ -233,10 +233,11 @@ impl Engine {
             }
             let np = NewProxy {
                 proxy_name: t.proxy_name(),
-                proxy_type: "http".into(),
+                proxy_type: if t.port.is_some() { "tcp" } else { "http" }.into(),
                 metas,
-                subdomain: Some(t.subdomain.clone()),
+                subdomain: if t.port.is_some() { None } else { Some(t.subdomain.clone()) },
                 host_header_rewrite: t.host_header_rewrite.clone(),
+                port: t.port,
             };
             let frame = wire::encode_msg(TYPE_NEW_PROXY, &np).context("encoding NewProxy")?;
             tunnels_by_name.insert(t.proxy_name(), t.clone());

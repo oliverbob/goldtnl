@@ -73,6 +73,9 @@ pub struct NewProxy {
     pub subdomain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_header_rewrite: Option<String>,
+    /// Dedicated server-side TCP port (tcp mode). None = HTTP vhost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
