@@ -309,3 +309,40 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub password_sha256: String,
 }
+
+/// First-run credentials, stored separately from tunnel.toml so the setup
+/// flow can create them without touching the user's tunnel config.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct AuthFile {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password_sha256: String,
+    #[serde(default)]
+    pub totp_secret: String,
+}
+
+impl AuthFile {
+    pub fn path() -> std::path::PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        std::path::Path::new(&home).join(".config/gntl-tunnel.auth")
+    }
+    pub fn load() -> Option<Self> {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| toml::from_str::<Self>(&s).ok())
+    }
+    pub fn save(&self) -> std::io::Result<()> {
+        let p = Self::path();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&p, toml::to_string_pretty(self).unwrap_or_default())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+}

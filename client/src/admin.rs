@@ -46,21 +46,39 @@ impl AuthCtx {
         })
     }
 
+    /// Config merged with the first-run auth file (if any).
+    pub fn effective(&self) -> crate::config::SecurityConfig {
+        let mut c = self.cfg.clone();
+        if let Some(f) = crate::config::AuthFile::load() {
+            if !f.username.is_empty() {
+                c.username = f.username;
+            }
+            if !f.password_sha256.is_empty() {
+                c.password_sha256 = f.password_sha256;
+            }
+            if !f.totp_secret.is_empty() {
+                c.totp_secret = f.totp_secret;
+            }
+        }
+        c
+    }
+
     pub fn twofa_on(&self) -> bool {
-        !self.cfg.totp_secret.is_empty()
+        !self.effective().totp_secret.is_empty()
     }
 
     fn password_ok(&self, user: &str, pass: &str) -> bool {
-        if self.cfg.username.is_empty() || user != self.cfg.username {
+        let cfg = self.effective();
+        if cfg.username.is_empty() || user != cfg.username {
             return false;
         }
-        if !self.cfg.password_sha256.is_empty() {
+        if !cfg.password_sha256.is_empty() {
             let mut h = Sha256::new();
             h.update(pass.as_bytes());
             let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            return hex_eq(&hex, &self.cfg.password_sha256);
+            return hex_eq(&hex, &cfg.password_sha256);
         }
-        !self.cfg.password.is_empty() && pass == self.cfg.password
+        !cfg.password.is_empty() && pass == cfg.password
     }
 
     fn issue_pre(&self) -> String {
@@ -189,6 +207,7 @@ async fn handle(
             | (Method::GET, "/api/flow")
             | (Method::POST, "/api/login")
             | (Method::POST, "/api/2fa")
+            | (Method::POST, "/api/setup")
     );
 
     if !ungated && ctx.twofa_on() {
@@ -211,12 +230,59 @@ async fn handle(
         ),
         (Method::GET, "/favicon.ico") => respond(StatusCode::OK, "image/png", FAVICON.to_vec()),
         (Method::GET, "/api/flow") => {
-            let flow = if ctx.cfg.username.is_empty() {
+            let eff = ctx.effective();
+            let flow = if eff.username.is_empty() && eff.totp_secret.is_empty() {
+                "setup"
+            } else if eff.username.is_empty() {
                 "totp"
+            } else if eff.totp_secret.is_empty() {
+                "password"
             } else {
                 "password+totp"
             };
             respond_json(StatusCode::OK, &format!(r#"{{"flow":"{flow}"}}"#).into_bytes())
+        }
+        (Method::POST, "/api/setup") => {
+            let eff = ctx.effective();
+            if !eff.username.is_empty()
+                || !eff.totp_secret.is_empty()
+                || crate::config::AuthFile::load().is_some()
+            {
+                return respond_json(
+                    StatusCode::FORBIDDEN,
+                    br#"{"ok":false,"error":"setup already done"}"#,
+                );
+            }
+            let body = read_body(req).await;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let user = v.get("username").and_then(|x| x.as_str()).unwrap_or("");
+            let pass = v.get("password").and_then(|x| x.as_str()).unwrap_or("");
+            if v.get("confirm").and_then(|x| x.as_str()).unwrap_or("") != pass {
+                return respond_json(StatusCode::BAD_REQUEST, br#"{"ok":false,"error":"passwords differ"}"#);
+            }
+            if pass.len() < 8 {
+                return respond_json(StatusCode::BAD_REQUEST, br#"{"ok":false,"error":"password too short (min 8)"}"#);
+            }
+            let mut h = sha2::Sha256::new();
+            h.update(pass.as_bytes());
+            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            let file = crate::config::AuthFile {
+                username: user.to_string(),
+                password_sha256: hex,
+                totp_secret: String::new(),
+            };
+            if file.save().is_err() {
+                return respond_json(StatusCode::INTERNAL_SERVER_ERROR, br#"{"ok":false,"error":"cannot save auth file"}"#);
+            }
+            let mut resp = respond_json(StatusCode::OK, br#"{"ok":true}"#);
+            resp.headers_mut().insert(
+                header::SET_COOKIE,
+                header::HeaderValue::from_str(&format!(
+                    "gbl_auth={token}; Path=/; HttpOnly; SameSite=Strict"
+                ))
+                .unwrap(),
+            );
+            resp
         }
         (Method::POST, "/api/login") => {
             let body = read_body(req).await;
@@ -227,7 +293,8 @@ async fn handle(
                 return respond_json(StatusCode::UNAUTHORIZED, br#"{"ok":false}"#);
             }
             let pre = ctx.issue_pre();
-            let mut resp = respond_json(StatusCode::OK, br#"{"ok":true,"stage":"2fa"}"#);
+            let stage = if ctx.effective().totp_secret.is_empty() { "done" } else { "2fa" };
+            let mut resp = respond_json(StatusCode::OK, &format!(r#"{{"ok":true,"stage":"{stage}"}}"#).into_bytes());
             resp.headers_mut().insert(
                 header::SET_COOKIE,
                 header::HeaderValue::from_str(&format!(
@@ -257,7 +324,8 @@ async fn handle(
             let body = read_body(req).await;
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
-            if !crate::totp::verify(&ctx.cfg.totp_secret, code) {
+            let secret = ctx.effective().totp_secret;
+            if !secret.is_empty() && !crate::totp::verify(&secret, code) {
                 return respond_json(StatusCode::UNAUTHORIZED, br#"{"ok":false}"#);
             }
             let mut resp = respond_json(StatusCode::OK, br#"{"ok":true}"#);
@@ -279,11 +347,21 @@ async fn handle(
             respond_json(StatusCode::ACCEPTED, br#"{"ok":true}"#)
         }
         (Method::GET, "/api/profile") => {
+            let e = ctx.effective();
+            let flow = if e.username.is_empty() && e.totp_secret.is_empty() {
+                "setup"
+            } else if e.username.is_empty() {
+                "totp"
+            } else if e.totp_secret.is_empty() {
+                "password"
+            } else {
+                "password+totp"
+            };
             let body = serde_json::json!({
                 "user": whoami(),
                 "mode": current_mode(),
                 "twofa": ctx.twofa_on(),
-                "flow": if ctx.cfg.username.is_empty() { "totp" } else { "password+totp" },
+                "flow": flow,
             });
             respond_json(StatusCode::OK, &serde_json::to_vec(&body).unwrap())
         }

@@ -130,6 +130,13 @@
     <input id="pass" type="password" placeholder="password" autocomplete="current-password">
     <div class="row"><button id="loginBtn">Next</button></div>
   </div>
+  <div id="stageSetup" style="display:none">
+    <p class="warn">First run: create the dashboard username and password.</p>
+    <input id="suUser" placeholder="username" autocomplete="username">
+    <input id="suPass" type="password" placeholder="new password (min 8 chars)" autocomplete="new-password">
+    <input id="suPass2" type="password" placeholder="repeat password" autocomplete="new-password">
+    <div class="row"><button id="setupBtn">Create account</button></div>
+  </div>
   <div id="stageTotp" style="display:none">
     <p class="warn">Enter the 6-digit code from your authenticator.</p>
     <input id="code" inputmode="numeric" maxlength="6" placeholder="000000">
@@ -170,10 +177,21 @@ async function initLogin() {
   try { const r = await fetch("/api/flow"); loginFlow = (await r.json()).flow || "totp"; } catch (e) {}
   $("stagePass").style.display = loginFlow === "password+totp" ? "" : "none";
   $("stageTotp").style.display = loginFlow === "password+totp" ? "none" : "";
+  $("stageSetup").style.display = loginFlow === "setup" ? "" : "none";
 }
+$("setupBtn").onclick = async () => {
+  const r = await fetch("/api/setup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: $("suUser").value, password: $("suPass").value, confirm: $("suPass2").value }) });
+  const j = await r.json().catch(() => ({}));
+  if (r.ok) { $("loginOverlay").classList.remove("show"); poll(); }
+  else alert(j.error || "setup failed");
+};
 $("loginBtn").onclick = async () => {
   const r = await fetch("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: $("user").value, password: $("pass").value }) });
-  if (r.ok) { $("stagePass").style.display = "none"; $("stageTotp").style.display = ""; $("code").focus(); }
+  const j = await r.json().catch(() => ({}));
+  if (r.ok) {
+    if (j.stage === "done") { $("loginOverlay").classList.remove("show"); poll(); return; }
+    $("stagePass").style.display = "none"; $("stageTotp").style.display = ""; $("code").focus();
+  }
 };
 $("codeBtn").onclick = async () => {
   const r = await fetch("/api/2fa", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value }) });
