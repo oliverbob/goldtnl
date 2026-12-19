@@ -707,7 +707,7 @@ async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Regist
         };
         let entry = registry.lock().unwrap_or_else(|e| e.into_inner()).get(&head.subdomain);
         let Some(entry) = entry else {
-            write_response(&mut sock, 502, "no tunnel for this host").await;
+            serve_not_active(&mut sock, 404).await;
             return Ok(());
         };
         if work.is_none() {
@@ -726,7 +726,7 @@ async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Regist
             work = match tokio::time::timeout(Duration::from_secs(15), rx).await {
                 Ok(Ok(Ok(s))) => Some(s),
                 _ => {
-                    write_response(&mut sock, 502, "work stream unavailable").await;
+                    serve_not_active(&mut sock, 502).await;
                     return Ok(());
                 }
             };
@@ -759,6 +759,29 @@ async fn handle_http(mut sock: TcpStream, registry: &Arc<std::sync::Mutex<Regist
     let _ = sock.shutdown().await;
     Ok(())
 }
+
+/// frp parity: when no tunnel is connected for the host, serve the same
+/// "Site not active" page frps serves via its custom404Page.
+async fn serve_not_active(sock: &mut TcpStream, status: u16) {
+    let body: Vec<u8> = std::fs::read("/var/www/frp/404.html").unwrap_or_else(|_| {
+        b"<!doctype html><html><head><title>Site not active</title></head><body><h1>Site not active</h1><p>No tunnel is connected for this subdomain.</p></body></html>"
+            .to_vec()
+    });
+    let reason = if status == 404 { "Not Found" } else { "Bad Gateway" };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}
+content-type: text/html; charset=utf-8
+content-length: {}
+connection: close
+
+",
+        body.len()
+    );
+    let _ = sock.write_all(head.as_bytes()).await;
+    let _ = sock.write_all(&body).await;
+    let _ = sock.shutdown().await;
+}
+
 async fn write_response(sock: &mut TcpStream, code: u16, msg: &str) {
     let body = format!("{{\"error\":{msg:?}}}");
     let reason = if code == 502 { "Bad Gateway" } else { "Error" };
