@@ -105,3 +105,15 @@ token = "..."
 ```
 
 Client (`gntl-tunnel --config tunnel.toml`): see `tunnel.example.toml`.
+## TCP mode (multi-port)
+
+`NewProxy.port` (new field) selects TCP mode: the server binds that port on
+`proxy_bind` and splices raw bytes to the client over a work connection,
+exactly like the HTTP vhost path but without parsing. One session can register
+any mix of HTTP subdomains and TCP ports.
+
+## Cert pinning
+
+The server prints `tls cert sha256` at startup. Clients may set
+`tls.pin_sha256`; the handshake then accepts only that exact certificate DER
+(strong two-party trust, no CA chain). Server requires TLS 1.2+ by default.
